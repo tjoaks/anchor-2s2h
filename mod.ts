@@ -19,9 +19,25 @@ interface UpdateClientDataPacket extends BasePacket {
   data: ClientData;
 }
 
+interface UpdateClientStatePacket extends BasePacket {
+  type: "UPDATE_CLIENT_STATE";
+  state: ClientData;
+}
+
 interface AllClientDataPacket extends BasePacket {
   type: "ALL_CLIENT_DATA";
   clients: ClientData[];
+}
+
+interface AllClientStatePacket extends BasePacket {
+  type: "ALL_CLIENT_STATE";
+  state: ClientData[];
+}
+
+interface HandshakePacket extends BasePacket {
+  type: "HANDSHAKE";
+  clientState?: ClientData;
+  roomState?: any;
 }
 
 interface ServerMessagePacket extends BasePacket {
@@ -33,19 +49,35 @@ interface DisableAnchorPacket extends BasePacket {
   type: "DISABLE_ANCHOR";
 }
 
+interface GiveItemPacket extends BasePacket {
+  type: "GIVE_ITEM";
+  targetTeamId: string;
+  addToQueue: boolean;
+  getItemId: number;
+}
+
 interface OtherPackets extends BasePacket {
   type:
     | "REQUEST_SAVE_STATE"
     | "PUSH_SAVE_STATE"
     | "GAME_COMPLETE"
-    | "HEARTBEAT";
+    | "HEARTBEAT"
+    | "REQUEST_TEAM_STATE"
+    | "UPDATE_TEAM_STATE"
+    | "REQUEST_TELEPORT"
+    | "TELEPORT_TO"
+    | "PLAYER_UPDATE";
 }
 
 type Packet =
   | UpdateClientDataPacket
+  | UpdateClientStatePacket
+  | HandshakePacket
   | DisableAnchorPacket
   | ServerMessagePacket
   | AllClientDataPacket
+  | AllClientStatePacket
+  | GiveItemPacket
   | OtherPackets;
 
 interface ServerStats {
@@ -263,12 +295,67 @@ class Client {
         this.log(`-> ${packetObject.type} packet`);
       }
 
+      // Handle HANDSHAKE packets (MM mod sends clientState in handshake)
+      if (packetObject.type === "HANDSHAKE") {
+        const handshake = packetObject as HandshakePacket;
+        if (handshake.clientState) {
+          this.data = handshake.clientState;
+          if (this.room) {
+            this.room.broadcastAllClientState();
+          }
+        }
+      }
+
+      // Handle original Anchor UPDATE_CLIENT_DATA
       if (packetObject.type === "UPDATE_CLIENT_DATA") {
         this.data = packetObject.data;
+        if (this.room) {
+          this.room.broadcastAllClientState();
+        }
+      }
+
+      // Handle MM mod UPDATE_CLIENT_STATE
+      if (packetObject.type === "UPDATE_CLIENT_STATE") {
+        const statePacket = packetObject as UpdateClientStatePacket;
+        this.data = statePacket.state;
+        if (this.room) {
+          this.room.broadcastAllClientState();
+        }
       }
 
       if (packetObject.type === "GAME_COMPLETE") {
         this.server.stats.gamesCompleted++;
+      }
+
+      // Handle GIVE_ITEM packets
+      if (packetObject.type === "GIVE_ITEM") {
+        const giveItemPacket = packetObject as GiveItemPacket;
+        
+        if (!this.room) {
+          this.log("Not in a room, cannot send GIVE_ITEM");
+          return;
+        }
+        
+        // Find target clients by team ID
+        const targetClients = this.room.clients.filter(client => 
+          client.data.teamId === giveItemPacket.targetTeamId
+        );
+        
+        if (targetClients.length > 0) {
+          // Send to all clients in the target team (excluding sender)
+          targetClients.forEach(targetClient => {
+            if (targetClient !== this) {
+              targetClient.sendPacket(giveItemPacket);
+            }
+          });
+          
+          if (!packetObject.quiet && !quietMode) {
+            this.log(`Sent GIVE_ITEM (${giveItemPacket.getItemId}) to team "${giveItemPacket.targetTeamId}" (${targetClients.length} clients)`);
+          }
+        } else {
+          this.log(`No clients found for team "${giveItemPacket.targetTeamId}"`);
+        }
+        return;
       }
 
       if (packetObject.roomId && !this.room) {
@@ -304,6 +391,7 @@ class Client {
         });
         this.room.requestingStateClients = [];
       } else {
+        // Broadcast all other packets (including MM-specific ones)
         this.room.broadcastPacket(packetObject, this);
       }
     } catch (error) {
@@ -371,7 +459,7 @@ class Room {
     this.clients.push(client);
     client.room = this;
 
-    this.broadcastAllClientData();
+    this.broadcastAllClientState();
   }
 
   removeClient(client: Client) {
@@ -383,25 +471,32 @@ class Room {
     }
 
     if (this.clients.length) {
-      this.broadcastAllClientData();
+      this.broadcastAllClientState();
     } else {
       this.log("No clients left, removing room");
       this.server.removeRoom(this);
     }
   }
 
-  broadcastAllClientData() {
+  broadcastAllClientState() {
     if (!quietMode) {
-      this.log("<- ALL_CLIENT_DATA packet");
+      this.log("<- ALL_CLIENT_STATE packet");
     }
     for (const client of this.clients) {
-      const packetObject = {
-        type: "ALL_CLIENT_DATA" as const,
-        roomId: this.id,
-        clients: this.clients.filter((c) => c !== client).map((c) => ({
+      // Get other clients' data and add clientId and self flag
+      const otherClientsData = this.clients
+        .filter((c) => c !== client)
+        .map((c) => ({
           clientId: c.id,
+          self: false,
           ...c.data,
-        })),
+        }));
+
+      // MM mod expects data in 'state' field, not 'clients'
+      const packetObject = {
+        type: "ALL_CLIENT_STATE" as const,
+        roomId: this.id,
+        state: otherClientsData,
       };
 
       client.sendPacket(packetObject);
